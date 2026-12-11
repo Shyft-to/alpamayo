@@ -36,6 +36,7 @@ pub const READ_DISK_SECONDS_TOTAL: &str = "read_disk_seconds_total"; // x_subscr
 pub const WRITE_BLOCK_SYNC_SECONDS: &str = "write_block_sync_seconds";
 
 pub const RPC_WORKERS_CPU_SECONDS_TOTAL: &str = "rpc_workers_cpu_seconds_total"; // x_subscription_id, method
+pub const RPC_GETBLOCK_CACHE_TOTAL: &str = "rpc_getblock_cache_total"; // result
 
 pub const RPC_UPSTREAM_REQUESTS_TOTAL: &str = "rpc_upstream_requests_total"; // x_subscription_id, upstream, method, reason
 pub const RPC_UPSTREAM_DURATION_SECONDS: &str = "rpc_upstream_duration_seconds"; // x_subscription_id, upstream, method, reason
@@ -103,6 +104,11 @@ pub fn setup() -> anyhow::Result<PrometheusHandle> {
     describe_gauge!(
         RPC_WORKERS_CPU_SECONDS_TOTAL,
         "CPU consumption by RPC workers by x-subscription-id and method"
+    );
+
+    describe_counter!(
+        RPC_GETBLOCK_CACHE_TOTAL,
+        "getBlock cache lookups by result: hit (already encoded), miss (encoded now or waited for in-flight encode), skip (slot too old to cache)"
     );
 
     describe_counter!(

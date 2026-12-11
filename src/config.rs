@@ -392,6 +392,9 @@ pub struct ConfigRpc {
     /// Thread pool to parse / encode data
     #[serde(default)]
     pub workers: ConfigRpcWorkers,
+    /// Cache of encoded getBlock responses, shared between requests with the same params
+    #[serde(default)]
+    pub getblock_cache: ConfigRpcGetBlockCache,
     /// Health check options for getHealth
     #[serde(default)]
     pub health_check: ConfigRpcHealthCheck,
@@ -573,6 +576,26 @@ impl ConfigRpcUpstream {
                 return Err(de::Error::custom(format!("unknown HTTP version: {value}")));
             }
         })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConfigRpcGetBlockCache {
+    /// Max total size of cached responses, `0` disables the cache
+    #[serde(deserialize_with = "deserialize_humansize_usize")]
+    pub max_size: usize,
+    /// How long an entry is kept after it was created
+    #[serde(with = "humantime_serde")]
+    pub ttl: Duration,
+}
+
+impl Default for ConfigRpcGetBlockCache {
+    fn default() -> Self {
+        Self {
+            max_size: 1024 * 1024 * 1024, // 1GiB
+            ttl: Duration::from_secs(60),
+        }
     }
 }
 
