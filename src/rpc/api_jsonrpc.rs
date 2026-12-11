@@ -653,6 +653,10 @@ impl RpcRequestBlockWorkRequest {
 
     pub fn process(mut self) {
         if let Some(tx) = self.tx.take() {
+            // client gone (e.g. timed out and disconnected): skip decode + encode
+            if tx.is_closed() {
+                return;
+            }
             let ts = quanta::Instant::now();
             let _ = tx.send(Self::process2(
                 self.bytes,
@@ -3425,6 +3429,10 @@ impl RpcRequestTransactionWorkRequest {
 
     pub fn process(mut self) {
         if let Some(tx) = self.tx.take() {
+            // client gone (e.g. timed out and disconnected): skip decode + encode
+            if tx.is_closed() {
+                return;
+            }
             let ts = quanta::Instant::now();
             let _ = tx.send(Self::process2(
                 self.bytes,
