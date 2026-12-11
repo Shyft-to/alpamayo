@@ -431,27 +431,22 @@ fn max_encoded_len(len: usize) -> usize {
     len + (len + 1) / 2
 }
 
+// alpamayo patch: inputs longer than this use `encode_digits_fast`
+#[cfg(feature = "alloc")]
+const FAST_MIN_LEN: usize = 64;
+
 fn encode_into<'a, I>(input: I, output: &mut [u8], alpha: &Alphabet) -> Result<usize>
 where
     I: Clone + IntoIterator<Item = &'a u8>,
 {
-    let mut index = 0;
-    for &val in input.clone() {
-        let mut carry = val as usize;
-        for byte in &mut output[..index] {
-            carry += (*byte as usize) << 8;
-            *byte = (carry % 58) as u8;
-            carry /= 58;
-        }
-        while carry > 0 {
-            if index == output.len() {
-                return Err(Error::BufferTooSmall);
-            }
-            output[index] = (carry % 58) as u8;
-            index += 1;
-            carry /= 58;
-        }
-    }
+    #[cfg(feature = "alloc")]
+    let mut index = if input.clone().into_iter().nth(FAST_MIN_LEN).is_some() {
+        encode_digits_fast(input.clone(), output)?
+    } else {
+        encode_digits(input.clone(), output)?
+    };
+    #[cfg(not(feature = "alloc"))]
+    let mut index = encode_digits(input.clone(), output)?;
 
     for _ in input.into_iter().take_while(|v| **v == 0) {
         if index == output.len() {
@@ -467,6 +462,136 @@ where
 
     output[..index].reverse();
     Ok(index)
+}
+
+/// Writes base58 digits (values 0..58) of `input` into `output`, least significant
+/// first, without leading zero bytes. Upstream algorithm: one byte per pass.
+fn encode_digits<'a, I>(input: I, output: &mut [u8]) -> Result<usize>
+where
+    I: IntoIterator<Item = &'a u8>,
+{
+    let mut index = 0;
+    for &val in input {
+        let mut carry = val as usize;
+        for byte in &mut output[..index] {
+            carry += (*byte as usize) << 8;
+            *byte = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            if index == output.len() {
+                return Err(Error::BufferTooSmall);
+            }
+            output[index] = (carry % 58) as u8;
+            index += 1;
+            carry /= 58;
+        }
+    }
+    Ok(index)
+}
+
+/// Same output as `encode_digits`, ~10-20x faster on long inputs (alpamayo patch).
+///
+/// Still O(n^2), but each pass consumes 4 input bytes and updates limbs holding
+/// 5 base58 digits (base 58^5 < 2^30), so it does ~20x fewer passes over the
+/// state. Overflow: limb << 32 < 2^62 and carry stays below ~2^33.
+#[cfg(feature = "alloc")]
+fn encode_digits_fast<'a, I>(input: I, output: &mut [u8]) -> Result<usize>
+where
+    I: IntoIterator<Item = &'a u8>,
+{
+    const BASE: u64 = 58 * 58 * 58 * 58 * 58;
+
+    let mut limbs: Vec<u32> = Vec::new();
+    let mut iter = input.into_iter();
+    loop {
+        let mut chunk = 0u64;
+        let mut shift = 0u32;
+        while shift < 32 {
+            match iter.next() {
+                Some(&byte) => {
+                    chunk = (chunk << 8) | u64::from(byte);
+                    shift += 8;
+                }
+                None => break,
+            }
+        }
+        if shift == 0 {
+            break;
+        }
+
+        let mut carry = chunk;
+        for limb in limbs.iter_mut() {
+            carry += u64::from(*limb) << shift;
+            *limb = (carry % BASE) as u32;
+            carry /= BASE;
+        }
+        while carry > 0 {
+            limbs.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+    }
+
+    // every limb is 5 digits, except the most significant one which has no leading zeros
+    let mut index = 0;
+    let count = limbs.len();
+    for (i, mut limb) in limbs.into_iter().enumerate() {
+        for _ in 0..5 {
+            if i + 1 == count && limb == 0 {
+                break;
+            }
+            if index == output.len() {
+                return Err(Error::BufferTooSmall);
+            }
+            output[index] = (limb % 58) as u8;
+            index += 1;
+            limb /= 58;
+        }
+    }
+    Ok(index)
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod alpamayo_fast_tests {
+    use super::{encode_digits, encode_digits_fast};
+    use alloc::vec;
+
+    #[test]
+    fn fast_matches_upstream() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut inputs = vec![
+            vec![],
+            vec![0],
+            vec![0; 70],
+            vec![255; 300],
+            [vec![0, 0, 1], vec![0; 100]].concat(),
+        ];
+        for _ in 0..2000 {
+            let len = (next() % 600) as usize;
+            inputs.push(
+                (0..len)
+                    .map(|_| match next() % 3 {
+                        0 => 0,
+                        1 => 255,
+                        _ => next() as u8,
+                    })
+                    .collect(),
+            );
+        }
+        for input in inputs {
+            let mut a = vec![0u8; input.len() * 2 + 1];
+            let mut b = vec![0u8; input.len() * 2 + 1];
+            let na = encode_digits(&input, &mut a).unwrap();
+            let nb = encode_digits_fast(&input, &mut b).unwrap();
+            assert_eq!(a[..na], b[..nb], "input {input:?}");
+        }
+    }
 }
 
 #[cfg(feature = "check")]
