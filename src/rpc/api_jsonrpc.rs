@@ -1,7 +1,7 @@
 use {
     crate::{
-        config::{ConfigRpc, ConfigRpcCallJson},
-        metrics::RPC_WORKERS_CPU_SECONDS_TOTAL,
+        config::{ConfigRpc, ConfigRpcCallJson, ConfigRpcGetBlockCache},
+        metrics::{RPC_GETBLOCK_CACHE_TOTAL, RPC_WORKERS_CPU_SECONDS_TOTAL},
         rpc::{upstream::RpcClientJsonrpc, workers::WorkRequest},
         storage::{
             read::{
@@ -26,7 +26,7 @@ use {
         Extensions, Id, Params, Request, Response, ResponsePayload, TwoPointZero,
         error::{ErrorObjectOwned, INVALID_PARAMS_MSG},
     },
-    metrics::gauge,
+    metrics::{counter, gauge},
     prost::Message,
     richat_metrics::duration_to_seconds,
     richat_shared::jsonrpc::{
@@ -69,16 +69,17 @@ use {
         TransactionStatus, TransactionWithStatusMeta, UiConfirmedBlock, UiTransactionEncoding,
     },
     std::{
+        collections::VecDeque,
         future::Future,
         str::FromStr,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
     },
     tokio::{
-        sync::{mpsc, oneshot},
+        sync::{OnceCell, mpsc, oneshot},
         task::spawn_blocking,
         time::sleep,
     },
@@ -113,6 +114,7 @@ pub struct State {
     db_write_inflation_reward: RocksdbWriteInflationReward,
     upstreams: Vec<RpcClientJsonrpc>,
     workers: Sender<WorkRequest>,
+    getblock_cache: Option<BlockCache>,
     cluster_processed_slot: Arc<AtomicU64>,
     health_check_slot_distance: u64,
     health_disabled: Arc<AtomicBool>,
@@ -165,6 +167,7 @@ impl State {
             db_write_inflation_reward,
             upstreams,
             workers,
+            getblock_cache: BlockCache::new(&config.getblock_cache),
             cluster_processed_slot,
             health_check_slot_distance: config.health_check.slot_distance,
             health_disabled,
@@ -453,9 +456,13 @@ fn verify_and_parse_signatures_for_address_params(
     }
 }
 
-async fn process_with_workers(
-    (state, mut request, rx): (Arc<State>, WorkRequest, oneshot::Receiver<RpcRequestResult>),
-) -> RpcRequestResult {
+async fn process_with_workers<T>(
+    (state, mut request, rx): (
+        Arc<State>,
+        WorkRequest,
+        oneshot::Receiver<anyhow::Result<T>>,
+    ),
+) -> anyhow::Result<T> {
     loop {
         match state.workers.try_send(request) {
             Ok(()) => break,
@@ -471,6 +478,93 @@ async fn process_with_workers(
         Ok(response) => response,
         Err(_) => anyhow::bail!("failed to get encoded request"),
     }
+}
+
+// cache only blocks near the tip: many clients request them, older slots are mostly single-client backfill
+const BLOCK_CACHE_MAX_SLOT_AGE: Slot = 300;
+
+// slot, encoding, transaction details, rewards, max supported transaction version
+type BlockCacheKey = (
+    Slot,
+    UiTransactionEncoding,
+    TransactionDetails,
+    bool,
+    Option<u8>,
+);
+// serialized `result` of getBlock response (without `jsonrpc` / `id`)
+type BlockCacheCell = Arc<OnceCell<Arc<Vec<u8>>>>;
+
+// ponytail: FIFO eviction + O(n) size scan on each new key; fine for a few thousand
+// recent-slot entries, switch to a size-aware LRU if the cache grows much bigger
+struct BlockCache {
+    max_size: usize,
+    ttl: Duration,
+    entries: Mutex<(
+        HashMap<BlockCacheKey, BlockCacheCell>,
+        VecDeque<(Instant, BlockCacheKey)>,
+    )>,
+}
+
+impl std::fmt::Debug for BlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockCache")
+            .field("max_size", &self.max_size)
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BlockCache {
+    fn new(config: &ConfigRpcGetBlockCache) -> Option<Self> {
+        (config.max_size > 0).then(|| Self {
+            max_size: config.max_size,
+            ttl: config.ttl,
+            entries: Mutex::default(),
+        })
+    }
+
+    fn get(&self, key: BlockCacheKey) -> BlockCacheCell {
+        let mut guard = self.entries.lock().expect("poisoned mutex");
+        let (map, order) = &mut *guard;
+        if let Some(cell) = map.get(&key) {
+            return Arc::clone(cell);
+        }
+
+        let now = Instant::now();
+        let cell_size = |cell: &BlockCacheCell| cell.get().map_or(0, |value| value.len());
+        let mut size = map.values().map(cell_size).sum::<usize>();
+        while let Some((ts, old_key)) = order.front() {
+            if now.duration_since(*ts) < self.ttl && size <= self.max_size {
+                break;
+            }
+            if let Some(cell) = map.remove(old_key) {
+                size -= cell_size(&cell);
+            }
+            order.pop_front();
+        }
+
+        let cell = BlockCacheCell::default();
+        map.insert(key, Arc::clone(&cell));
+        order.push_back((now, key));
+        cell
+    }
+}
+
+enum BlockLoadError {
+    Failed(anyhow::Error),
+    Upstream(&'static str),
+    Response(Vec<u8>),
+}
+
+fn jsonrpc_response_success_raw(id: &Id<'_>, result: &[u8]) -> Vec<u8> {
+    let id = to_vec(id);
+    let mut response = Vec::with_capacity(result.len() + id.len() + 40);
+    response.extend_from_slice(br#"{"jsonrpc":"2.0","result":"#);
+    response.extend_from_slice(result);
+    response.extend_from_slice(br#","id":"#);
+    response.extend_from_slice(&id);
+    response.push(b'}');
+    response
 }
 
 struct RpcRequestBlock {
@@ -542,6 +636,52 @@ impl RpcRequestHandler for RpcRequestBlock {
             return self.fetch_upstream(deadline, REASON_BELOW_RETENTION).await;
         }
 
+        // concurrent requests with the same key wait for a single read + encode;
+        // errors are not cached and are returned only to the request that produced them
+        let loaded = match self.state.getblock_cache.as_ref() {
+            Some(cache)
+                if self.slot + BLOCK_CACHE_MAX_SLOT_AGE
+                    >= self.state.stored_slots.confirmed_load() =>
+            {
+                let cell = cache.get((
+                    self.slot,
+                    self.encoding,
+                    self.encoding_options.transaction_details,
+                    self.encoding_options.show_rewards,
+                    self.encoding_options.max_supported_transaction_version,
+                ));
+                let result = if cell.initialized() { "hit" } else { "miss" };
+                counter!(RPC_GETBLOCK_CACHE_TOTAL, "result" => result).increment(1);
+                cell.get_or_try_init(|| self.load(deadline)).await.cloned()
+            }
+            cache => {
+                if cache.is_some() {
+                    counter!(RPC_GETBLOCK_CACHE_TOTAL, "result" => "skip").increment(1);
+                }
+                self.load(deadline).await
+            }
+        };
+
+        match loaded {
+            Ok(result) => Ok(jsonrpc_response_success_raw(&self.id, &result)),
+            Err(BlockLoadError::Failed(error)) => Err(error),
+            Err(BlockLoadError::Upstream(reason)) => self.fetch_upstream(deadline, reason).await,
+            Err(BlockLoadError::Response(response)) => Ok(response),
+        }
+    }
+}
+
+impl RpcRequestBlock {
+    async fn load(&self, deadline: Instant) -> Result<Arc<Vec<u8>>, BlockLoadError> {
+        self.load2(deadline)
+            .await
+            .unwrap_or_else(|error| Err(BlockLoadError::Failed(error)))
+    }
+
+    async fn load2(
+        &self,
+        deadline: Instant,
+    ) -> anyhow::Result<Result<Arc<Vec<u8>>, BlockLoadError>> {
         // request
         let (tx, rx) = oneshot::channel();
         anyhow::ensure!(
@@ -562,14 +702,18 @@ impl RpcRequestHandler for RpcRequestBlock {
         };
         let bytes = match result {
             ReadResultBlock::Timeout => anyhow::bail!("timeout"),
-            ReadResultBlock::Removed => {
-                return self.fetch_upstream(deadline, REASON_REMOVED).await;
-            }
+            ReadResultBlock::Removed => return Ok(Err(BlockLoadError::Upstream(REASON_REMOVED))),
             ReadResultBlock::Dead => {
-                return Ok(Self::error_skipped(self.id, self.slot));
+                return Ok(Err(BlockLoadError::Response(Self::error_skipped(
+                    self.id.clone(),
+                    self.slot,
+                ))));
             }
             ReadResultBlock::NotAvailable => {
-                return Ok(Self::error_not_available(self.id, self.slot));
+                return Ok(Err(BlockLoadError::Response(Self::error_not_available(
+                    self.id.clone(),
+                    self.slot,
+                ))));
             }
             ReadResultBlock::Block(bytes) => bytes,
             ReadResultBlock::ReadError(error) => anyhow::bail!("read error: {error}"),
@@ -577,15 +721,18 @@ impl RpcRequestHandler for RpcRequestBlock {
 
         // verify that we still have data for that block (i.e. we read correct data)
         if self.slot <= self.state.stored_slots.first_available_load() {
-            return self.fetch_upstream(deadline, REASON_BELOW_RETENTION).await;
+            return Ok(Err(BlockLoadError::Upstream(REASON_BELOW_RETENTION)));
         }
 
         // parse, encode and serialize
-        process_with_workers(RpcRequestBlockWorkRequest::create(self, bytes)).await
+        Ok(
+            match process_with_workers(RpcRequestBlockWorkRequest::create(self, bytes)).await? {
+                Ok(result) => Ok(Arc::new(result)),
+                Err(response) => Err(BlockLoadError::Response(response)),
+            },
+        )
     }
-}
 
-impl RpcRequestBlock {
     async fn fetch_upstream(self, deadline: Instant, reason: &'static str) -> RpcRequestResult {
         if self.upstream_disabled {
             return Ok(jsonrpc_response_success(self.id, None::<()>));
@@ -630,29 +777,46 @@ pub struct RpcRequestBlockWorkRequest {
     encoding: UiTransactionEncoding,
     encoding_options: BlockEncodingOptions,
     bytes: Vec<u8>,
-    tx: Option<oneshot::Sender<RpcRequestResult>>,
+    tx: Option<oneshot::Sender<RpcRequestBlockWorkResult>>,
 }
+
+// Ok(serialized `result`) or Err(serialized error response)
+type RpcRequestBlockWorkResult = anyhow::Result<Result<Vec<u8>, Vec<u8>>>;
 
 impl RpcRequestBlockWorkRequest {
     fn create(
-        request: RpcRequestBlock,
+        request: &RpcRequestBlock,
         bytes: Vec<u8>,
-    ) -> (Arc<State>, WorkRequest, oneshot::Receiver<RpcRequestResult>) {
+    ) -> (
+        Arc<State>,
+        WorkRequest,
+        oneshot::Receiver<RpcRequestBlockWorkResult>,
+    ) {
         let (tx, rx) = oneshot::channel();
         let this = Self {
-            x_subscription_id: request.x_subscription_id,
-            id: request.id,
+            x_subscription_id: Arc::clone(&request.x_subscription_id),
+            id: request.id.clone(),
             slot: request.slot,
             encoding: request.encoding,
-            encoding_options: request.encoding_options,
+            encoding_options: BlockEncodingOptions {
+                transaction_details: request.encoding_options.transaction_details,
+                show_rewards: request.encoding_options.show_rewards,
+                max_supported_transaction_version: request
+                    .encoding_options
+                    .max_supported_transaction_version,
+            },
             bytes,
             tx: Some(tx),
         };
-        (request.state, WorkRequest::Block(this), rx)
+        (Arc::clone(&request.state), WorkRequest::Block(this), rx)
     }
 
     pub fn process(mut self) {
         if let Some(tx) = self.tx.take() {
+            // client gone (e.g. timed out and disconnected): skip decode + encode
+            if tx.is_closed() {
+                return;
+            }
             let ts = quanta::Instant::now();
             let _ = tx.send(Self::process2(
                 self.bytes,
@@ -676,13 +840,11 @@ impl RpcRequestBlockWorkRequest {
         slot: Slot,
         encoding: UiTransactionEncoding,
         encoding_options: BlockEncodingOptions,
-    ) -> RpcRequestResult {
+    ) -> RpcRequestBlockWorkResult {
         // parse, encode and serialize
         Ok(
-            match Self::parse_and_encode(&bytes, &id, slot, encoding, encoding_options)? {
-                Ok(block) => jsonrpc_response_success(id, &block),
-                Err(error) => error,
-            },
+            Self::parse_and_encode(&bytes, &id, slot, encoding, encoding_options)?
+                .map(|block| to_vec(&block)),
         )
     }
 
@@ -3425,6 +3587,10 @@ impl RpcRequestTransactionWorkRequest {
 
     pub fn process(mut self) {
         if let Some(tx) = self.tx.take() {
+            // client gone (e.g. timed out and disconnected): skip decode + encode
+            if tx.is_closed() {
+                return;
+            }
             let ts = quanta::Instant::now();
             let _ = tx.send(Self::process2(
                 self.bytes,

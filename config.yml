@@ -174,3 +174,8 @@ rpc:
     # threads: null # Number of workers, by default number of CPUs
     # affinity: null # Optional threads affinity
     channel_size: 4096 # Queue size to worker threads
+  # Cache of encoded getBlock responses for recent slots, concurrent requests with the same
+  # params wait for a single encode instead of encoding the same block again
+  getblock_cache:
+    max_size: 1GiB # Max total size of cached responses, 0 disables the cache
+    ttl: 60s # How long an entry is kept after it was created
