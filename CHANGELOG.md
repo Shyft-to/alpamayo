@@ -14,6 +14,9 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Features
 
+- alpamayo: bump to agave v4.5
+- alpamayo: getInflationReward returns `blockRewardAmount` and sums stake + block revenue sharing rewards per address, same as agave v4.5 (auto-detects feature `block_revenue_sharing` via upstream `getAccountInfo`)
+
 ### Breaking
 
 ## [0.18.2] - 2026-02-03

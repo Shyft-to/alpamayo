@@ -332,6 +332,9 @@ const fn reward_type_as_i32(reward_type: Option<RewardType>) -> i32 {
         Some(RewardType::Voting) => 4,
         Some(RewardType::DeactivatedStake) => 5,
         Some(RewardType::VATDebit) => 6,
+        Some(RewardType::BlockRevenueSharing) => 7,
+        // RewardType is non_exhaustive; storage-proto decodes unknown values as None
+        Some(_) => 0,
     }
 }
 

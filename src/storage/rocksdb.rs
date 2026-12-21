@@ -550,15 +550,39 @@ pub struct InflationRewardAddressValue {
 }
 
 impl InflationRewardAddressValue {
+    // Records with `block_reward_amount` (agave 4.5, feature block_revenue_sharing) start
+    // their tail with this marker. Legacy tails start with `commission`, a percentage
+    // (<= 100), so the marker never collides with a legacy record.
+    const EXTENDED: u8 = u8::MAX;
+    const FLAG_COMMISSION: u8 = 0b01;
+    const FLAG_COMMISSION_BPS: u8 = 0b10;
+
     fn encode(&self, buf: &mut Vec<u8>) {
         encode_varint(self.reward.epoch, buf);
         encode_varint(self.reward.effective_slot, buf);
         encode_varint(self.reward.amount, buf);
         encode_varint(self.reward.post_balance, buf);
-        // commission_bps is only ever set alongside commission (SIMD-0291), so it's
-        // appended right after it; old records (pre commission_bps) end up exactly 0
-        // or 1 trailing bytes, which decode() below still reads correctly.
-        if let Some(commission) = self.reward.commission {
+        if let Some(block_reward_amount) = self.reward.block_reward_amount {
+            let mut flags = 0;
+            if self.reward.commission.is_some() {
+                flags |= Self::FLAG_COMMISSION;
+            }
+            if self.reward.commission_bps.is_some() {
+                flags |= Self::FLAG_COMMISSION_BPS;
+            }
+            buf.put_u8(Self::EXTENDED);
+            buf.put_u8(flags);
+            if let Some(commission) = self.reward.commission {
+                buf.put_u8(commission);
+            }
+            if let Some(commission_bps) = self.reward.commission_bps {
+                buf.put_u16_le(commission_bps);
+            }
+            encode_varint(block_reward_amount, buf);
+        } else if let Some(commission) = self.reward.commission {
+            // commission_bps is only ever set alongside commission (SIMD-0291), so it's
+            // appended right after it; old records (pre commission_bps) end up exactly 0
+            // or 1 trailing bytes, which decode() below still reads correctly.
             buf.put_u8(commission);
             if let Some(commission_bps) = self.reward.commission_bps {
                 buf.put_u16_le(commission_bps);
@@ -572,13 +596,34 @@ impl InflationRewardAddressValue {
             decode_varint(&mut slice).context("failed to decode effective_slot")?;
         let amount = decode_varint(&mut slice).context("failed to decode amount")?;
         let post_balance = decode_varint(&mut slice).context("failed to decode post_balance")?;
-        let (commission, commission_bps) = match slice.len() {
-            0 => (None, None),
-            1 => (Some(slice[0]), None),
-            _ => (
-                Some(slice[0]),
-                Some(u16::from_le_bytes([slice[1], slice[2]])),
+        let (commission, commission_bps, block_reward_amount) = match slice {
+            [] => (None, None, None),
+            [Self::EXTENDED, flags, rest @ ..] => {
+                let flags = *flags;
+                let mut rest = rest;
+                let commission = if flags & Self::FLAG_COMMISSION != 0 {
+                    anyhow::ensure!(rest.remaining() >= 1, "not enough bytes for commission");
+                    Some(rest.get_u8())
+                } else {
+                    None
+                };
+                let commission_bps = if flags & Self::FLAG_COMMISSION_BPS != 0 {
+                    anyhow::ensure!(rest.remaining() >= 2, "not enough bytes for commission_bps");
+                    Some(rest.get_u16_le())
+                } else {
+                    None
+                };
+                let block_reward_amount =
+                    decode_varint(&mut rest).context("failed to decode block_reward_amount")?;
+                (commission, commission_bps, Some(block_reward_amount))
+            }
+            [commission] => (Some(*commission), None, None),
+            [commission, lo, hi, ..] => (
+                Some(*commission),
+                Some(u16::from_le_bytes([*lo, *hi])),
+                None,
             ),
+            [_, _] => anyhow::bail!("invalid inflation reward tail length"),
         };
 
         Ok(Self {
@@ -589,6 +634,7 @@ impl InflationRewardAddressValue {
                 post_balance,
                 commission,
                 commission_bps,
+                block_reward_amount,
             },
         })
     }
@@ -1942,5 +1988,71 @@ impl RocksdbRead {
             rx.await
                 .context("failed to get ReadRequest::InflationReward request result")?
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reward(
+        commission: Option<u8>,
+        commission_bps: Option<u16>,
+        block_reward_amount: Option<u64>,
+    ) -> RpcInflationReward {
+        RpcInflationReward {
+            epoch: 900,
+            effective_slot: 388_800_000,
+            amount: 123_456,
+            post_balance: 9_000_000_000,
+            commission,
+            commission_bps,
+            block_reward_amount,
+        }
+    }
+
+    #[test]
+    fn inflation_reward_address_value_roundtrip() {
+        for reward in [
+            reward(None, None, None),
+            reward(Some(5), None, None),
+            reward(Some(5), Some(500), None),
+            reward(None, None, Some(0)),
+            reward(None, None, Some(77)),
+            reward(Some(100), None, Some(0)),
+            reward(Some(5), Some(500), Some(u64::MAX)),
+            reward(None, Some(500), Some(1)),
+        ] {
+            let mut buf = vec![];
+            InflationRewardAddressValue {
+                reward: reward.clone(),
+            }
+            .encode(&mut buf);
+            let decoded = InflationRewardAddressValue::decode(&buf).unwrap().reward;
+            assert_eq!(decoded, reward);
+        }
+    }
+
+    #[test]
+    fn inflation_reward_address_value_legacy_tails() {
+        let mut head = vec![];
+        encode_varint(900, &mut head);
+        encode_varint(388_800_000, &mut head);
+        encode_varint(123_456, &mut head);
+        encode_varint(9_000_000_000, &mut head);
+
+        let decode = |tail: &[u8]| {
+            let mut buf = head.clone();
+            buf.extend_from_slice(tail);
+            InflationRewardAddressValue::decode(&buf).map(|value| value.reward)
+        };
+        assert_eq!(decode(&[]).unwrap(), reward(None, None, None));
+        assert_eq!(decode(&[100]).unwrap(), reward(Some(100), None, None));
+        assert_eq!(
+            decode(&[7, 0xf4, 0x01]).unwrap(),
+            reward(Some(7), Some(500), None)
+        );
+        assert!(decode(&[7, 0xf4]).is_err());
+        assert!(decode(&[InflationRewardAddressValue::EXTENDED, 0b01]).is_err());
     }
 }
