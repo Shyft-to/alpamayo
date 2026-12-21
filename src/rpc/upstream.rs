@@ -11,6 +11,8 @@ use {
         },
         util::HashMap,
     },
+    anyhow::Context,
+    base64::{Engine, prelude::BASE64_STANDARD},
     futures::future::{BoxFuture, FutureExt, Shared},
     http_body_util::{BodyExt, Full as BodyFull},
     hyper::{body::Bytes, http::Result as HttpResult},
@@ -550,6 +552,40 @@ impl RpcClientJsonrpc {
             .map_err(|error| anyhow::anyhow!(error))?;
 
         Ok(jsonrpc_response_success(id, payload))
+    }
+
+    /// Activation slot of a feature gate, `None` if not activated yet.
+    /// Reads the feature account (`Feature { activated_at: Option<Slot> }`, bincode).
+    pub async fn get_feature_activation_slot(
+        &self,
+        x_subscription_id: Arc<str>,
+        deadline: Instant,
+        feature_id: &Pubkey,
+        reason: &'static str,
+    ) -> anyhow::Result<Option<Slot>> {
+        let value = self
+            .inner
+            .call_get_success::<serde_json::Value>(
+                x_subscription_id,
+                "getAccountInfo",
+                json!([feature_id.to_string(), { "encoding": "base64", "commitment": "finalized" }]),
+                deadline,
+                reason,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        let Some(data) = value["value"]["data"][0].as_str() else {
+            return Ok(None); // account does not exist
+        };
+        let data = BASE64_STANDARD
+            .decode(data)
+            .context("failed to decode feature account data")?;
+        Ok(match data.as_slice() {
+            [1, slot @ ..] if slot.len() >= 8 => {
+                Some(Slot::from_le_bytes(slot[..8].try_into().unwrap()))
+            }
+            _ => None,
+        })
     }
 
     pub async fn get_first_available_block(

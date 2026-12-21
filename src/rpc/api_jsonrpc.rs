@@ -73,7 +73,7 @@ use {
         future::Future,
         str::FromStr,
         sync::{
-            Arc, Mutex,
+            Arc, Mutex, OnceLock,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
@@ -83,7 +83,7 @@ use {
         task::spawn_blocking,
         time::sleep,
     },
-    tracing::{debug, error},
+    tracing::{debug, error, warn},
 };
 
 // reasons why a request is forwarded to upstream, used as the "reason" metric label
@@ -93,6 +93,11 @@ const REASON_NOT_FOUND_LOCALLY: &str = "not_found_locally"; // not present in lo
 const REASON_INCOMPLETE_RESULTS: &str = "incomplete_results"; // local storage couldn't fill the requested limit
 const REASON_MISSING_STATUS: &str = "missing_status"; // signature status missing locally and history search requested
 const REASON_ALWAYS: &str = "always"; // method has no local source, always served from upstream
+const REASON_FEATURE_CHECK: &str = "feature_check"; // feature gate activation lookup (no bank locally)
+
+/// `agave_feature_set::block_revenue_sharing::id()`
+const FEATURE_BLOCK_REVENUE_SHARING: Pubkey =
+    solana_pubkey::pubkey!("BSJU9mabq6RAZb9cYsunqts1LfZ4Fp9GDAZxFWwevumX");
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,6 +123,8 @@ pub struct State {
     cluster_processed_slot: Arc<AtomicU64>,
     health_check_slot_distance: u64,
     health_disabled: Arc<AtomicBool>,
+    // activation is permanent, so only a positive lookup is cached
+    block_revenue_sharing_activation_slot: OnceLock<Slot>,
 }
 
 impl State {
@@ -171,6 +178,7 @@ impl State {
             cluster_processed_slot,
             health_check_slot_distance: config.health_check.slot_distance,
             health_disabled,
+            block_revenue_sharing_activation_slot: OnceLock::new(),
         })
     }
 
@@ -1516,6 +1524,45 @@ impl RpcRequestHandler for RpcRequestInflationReward {
     }
 }
 
+const fn is_stake_reward(reward_type: RewardType) -> bool {
+    matches!(
+        reward_type,
+        RewardType::Staking | RewardType::DeactivatedStake | RewardType::BlockRevenueSharing
+    )
+}
+
+/// Port of agave 4.5 `JsonRpcRequestProcessor::update_reward_response`: one address can get
+/// both a stake reward and a block revenue sharing reward, they are summed into one response.
+fn update_reward_response(
+    entry: std::collections::hash_map::Entry<'_, Pubkey, RpcInflationReward>,
+    epoch: Epoch,
+    slot: Slot,
+    reward: &Reward,
+    block_rewards_enabled: bool,
+) {
+    let reward_type = reward.reward_type;
+    let reward_response = entry.or_insert_with(|| RpcInflationReward {
+        epoch,
+        effective_slot: slot,
+        amount: 0,
+        post_balance: reward.post_balance,
+        commission: reward.commission,
+        commission_bps: reward.commission_bps,
+        block_reward_amount: (block_rewards_enabled && reward_type.is_some_and(is_stake_reward))
+            .then_some(0),
+    });
+    let amount = reward.lamports.unsigned_abs();
+    reward_response.amount = reward_response.amount.saturating_add(amount);
+    if block_rewards_enabled && reward_type == Some(RewardType::BlockRevenueSharing) {
+        reward_response.block_reward_amount = Some(
+            reward_response
+                .block_reward_amount
+                .unwrap_or(0)
+                .saturating_add(amount),
+        );
+    }
+}
+
 impl RpcRequestInflationReward {
     async fn get_inflation_reward(
         &mut self,
@@ -1525,10 +1572,17 @@ impl RpcRequestInflationReward {
         mut missed: Vec<usize>,
         base: Option<InflationRewardBaseValue>,
     ) -> anyhow::Result<Result<(), Vec<u8>>> {
+        let block_rewards_enabled = self.block_rewards_enabled(deadline).await?;
         let epoch_boundary_block = match base {
             Some(base) => base,
             None => match self
-                .get_inflation_reward_base(deadline, &addresses, rewards, &mut missed)
+                .get_inflation_reward_base(
+                    deadline,
+                    &addresses,
+                    rewards,
+                    &mut missed,
+                    block_rewards_enabled,
+                )
                 .await?
             {
                 Ok(base) => {
@@ -1598,11 +1652,12 @@ impl RpcRequestInflationReward {
                 };
 
                 // collect for addresses
-                let parititon_reward_map =
-                    self.filter_rewards(slot, block.rewards, &|reward_type| {
-                        reward_type == RewardType::Staking
-                            || reward_type == RewardType::DeactivatedStake
-                    })?;
+                let parititon_reward_map = self.filter_rewards(
+                    slot,
+                    block.rewards,
+                    block_rewards_enabled,
+                    &is_stake_reward,
+                )?;
                 for index in missed {
                     if let Some(reward) = parititon_reward_map.get(&addresses[index]) {
                         rewards[index] = Some(reward.clone());
@@ -1627,6 +1682,7 @@ impl RpcRequestInflationReward {
         addresses: &[Pubkey],
         rewards: &mut [Option<RpcInflationReward>],
         missed: &mut Vec<usize>,
+        block_rewards_enabled: bool,
     ) -> anyhow::Result<Result<InflationRewardBaseValue, Vec<u8>>> {
         // get first slot in epoch
         let first_slot_in_epoch = self
@@ -1668,9 +1724,10 @@ impl RpcRequestInflationReward {
         let epoch_reward_map = self.filter_rewards(
             first_confirmed_block_in_epoch,
             epoch_boundary_block.rewards,
+            block_rewards_enabled,
             &|reward_type| {
                 reward_type == RewardType::Voting
-                    || (!epoch_has_partitioned_rewards && reward_type == RewardType::Staking)
+                    || (!epoch_has_partitioned_rewards && is_stake_reward(reward_type))
             },
         )?;
         missed.retain(|index| {
@@ -1869,36 +1926,72 @@ impl RpcRequestInflationReward {
         }
     }
 
+    /// Same as agave `getInflationReward`: block revenue sharing (feature
+    /// `block_revenue_sharing`) is reported for rewards of the first full epoch with the
+    /// feature active, i.e. activated before the epoch boundary block that pays them.
+    async fn block_rewards_enabled(&self, deadline: Instant) -> anyhow::Result<bool> {
+        let first_slot_in_next_epoch = self
+            .state
+            .epoch_schedule
+            .get_first_slot_in_epoch(self.epoch.saturating_add(1));
+        if let Some(slot) = self.state.block_revenue_sharing_activation_slot.get() {
+            return Ok(*slot < first_slot_in_next_epoch);
+        }
+
+        // getLeaderSchedule is always served by an agave upstream, prefer it
+        let Some(upstream) = self
+            .state
+            .get_upstream(ConfigRpcCallJson::GetLeaderSchedule)
+            .or_else(|| self.state.upstreams.first())
+        else {
+            warn!("no upstream to check feature block_revenue_sharing, assume not active");
+            return Ok(false);
+        };
+        let activation_slot = upstream
+            .get_feature_activation_slot(
+                Arc::clone(&self.x_subscription_id),
+                deadline,
+                &FEATURE_BLOCK_REVENUE_SHARING,
+                REASON_FEATURE_CHECK,
+            )
+            .await?;
+        Ok(match activation_slot {
+            Some(slot) => {
+                let _ = self.state.block_revenue_sharing_activation_slot.set(slot);
+                slot < first_slot_in_next_epoch
+            }
+            None => false,
+        })
+    }
+
     fn filter_rewards<F>(
         &self,
         slot: Slot,
         rewards: Option<Vec<Reward>>,
+        block_rewards_enabled: bool,
         reward_type_filter: &F,
     ) -> anyhow::Result<HashMap<Pubkey, RpcInflationReward>>
     where
         F: Fn(RewardType) -> bool,
     {
-        rewards
-            .into_iter()
-            .flatten()
-            .filter_map(move |reward| {
-                reward.reward_type.is_some_and(reward_type_filter).then(|| {
-                    let pubkey = reward
-                        .pubkey
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("failed to parse {}", reward.pubkey))?;
-                    let inflation_reward = RpcInflationReward {
-                        epoch: self.epoch,
-                        effective_slot: slot,
-                        amount: reward.lamports.unsigned_abs(),
-                        post_balance: reward.post_balance,
-                        commission: reward.commission,
-                        commission_bps: reward.commission_bps,
-                    };
-                    Ok((pubkey, inflation_reward))
-                })
-            })
-            .collect()
+        let mut map = HashMap::<Pubkey, RpcInflationReward>::default();
+        for reward in rewards.into_iter().flatten() {
+            if !reward.reward_type.is_some_and(reward_type_filter) {
+                continue;
+            }
+            let pubkey = reward
+                .pubkey
+                .parse()
+                .map_err(|_| anyhow::anyhow!("failed to parse {}", reward.pubkey))?;
+            update_reward_response(
+                map.entry(pubkey),
+                self.epoch,
+                slot,
+                &reward,
+                block_rewards_enabled,
+            );
+        }
+        Ok(map)
     }
 
     async fn error_epoch_rewards_period_active(
@@ -3800,5 +3893,59 @@ impl RpcRequestHandler for RpcRequestIsBlockhashValid {
                 anyhow::bail!("read error: {error}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reward(pubkey: &Pubkey, reward_type: RewardType, lamports: i64) -> Reward {
+        Reward {
+            pubkey: pubkey.to_string(),
+            lamports,
+            post_balance: 1_000,
+            reward_type: Some(reward_type),
+            commission: (reward_type != RewardType::BlockRevenueSharing).then_some(5),
+            commission_bps: None,
+        }
+    }
+
+    fn collect(rewards: &[Reward], enabled: bool) -> HashMap<Pubkey, RpcInflationReward> {
+        let mut map = HashMap::default();
+        for r in rewards {
+            update_reward_response(map.entry(r.pubkey.parse().unwrap()), 10, 42, r, enabled);
+        }
+        map
+    }
+
+    #[test]
+    fn inflation_reward_merge_matches_agave() {
+        let (a, b, c, v) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let rewards = [
+            reward(&a, RewardType::Staking, 3),
+            reward(&a, RewardType::BlockRevenueSharing, 4),
+            reward(&b, RewardType::Staking, 2),
+            reward(&c, RewardType::BlockRevenueSharing, 7),
+            reward(&v, RewardType::Voting, 11),
+        ];
+
+        // feature active: summed amount, block share reported
+        let map = collect(&rewards, true);
+        assert_eq!((map[&a].amount, map[&a].block_reward_amount), (7, Some(4)));
+        assert_eq!(map[&a].commission, Some(5)); // taken from the first reward
+        assert_eq!((map[&b].amount, map[&b].block_reward_amount), (2, Some(0)));
+        assert_eq!((map[&c].amount, map[&c].block_reward_amount), (7, Some(7)));
+        assert_eq!((map[&v].amount, map[&v].block_reward_amount), (11, None));
+
+        // feature inactive: always null
+        let map = collect(&rewards, false);
+        assert!(map.values().all(|r| r.block_reward_amount.is_none()));
+        assert_eq!(map[&a].amount, 7);
     }
 }
