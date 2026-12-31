@@ -2,7 +2,9 @@ use {
     crate::{
         config::ConfigRpc,
         rpc::{api_httpget, api_jsonrpc, workers},
-        storage::{read::ReadRequest, rocksdb::RocksdbWriteInflationReward, slots::StoredSlots},
+        storage::{
+            read::ReadRequestsSender, rocksdb::RocksdbWriteInflationReward, slots::StoredSlots,
+        },
     },
     futures::future::{TryFutureExt, ready},
     http_body_util::{BodyExt, Empty as BodyEmpty},
@@ -12,7 +14,7 @@ use {
         server::conn::auto::Builder as ServerBuilder,
     },
     std::sync::{Arc, atomic::AtomicBool},
-    tokio::{net::TcpListener, sync::mpsc, task::JoinError},
+    tokio::{net::TcpListener, task::JoinError},
     tokio_util::sync::CancellationToken,
     tracing::{debug, error, info},
 };
@@ -20,7 +22,7 @@ use {
 pub async fn spawn(
     config: ConfigRpc,
     stored_slots: StoredSlots,
-    requests_tx: mpsc::Sender<ReadRequest>,
+    requests_tx: ReadRequestsSender,
     db_write_inflation_reward: RocksdbWriteInflationReward,
     shutdown: CancellationToken,
 ) -> anyhow::Result<impl Future<Output = Result<(), JoinError>>> {

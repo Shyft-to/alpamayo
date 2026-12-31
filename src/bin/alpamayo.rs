@@ -1,5 +1,5 @@
 use {
-    alpamayo::{config::Config, metrics, rpc, storage, version::VERSION},
+    alpamayo::{config::Config, metrics, rpc, storage, storage::read::ReadLane, version::VERSION},
     anyhow::Context,
     clap::Parser,
     futures::future::{FutureExt, TryFutureExt, ready, try_join_all},
@@ -94,7 +94,8 @@ fn try_main() -> anyhow::Result<()> {
 
     // Storage read / rpc channels
     let stored_slots = storage::slots::StoredSlots::default();
-    let (read_requests_tx, read_requests_rx) = mpsc::channel(config.rpc.request_channel_capacity);
+    let (read_requests_tx, read_fast_rx, read_heavy_rx) =
+        storage::read::ReadRequestsSender::channel(config.rpc.request_channel_capacity);
 
     // Open Rocksdb for slots and indexes
     let ts = Instant::now();
@@ -145,12 +146,19 @@ fn try_main() -> anyhow::Result<()> {
     threads.push(("alpSource".to_owned(), Some(jh)));
 
     // Storage read runtimes
-    let read_requests_rx = Arc::new(Mutex::new(read_requests_rx));
+    let read_fast_rx = Arc::new(Mutex::new(read_fast_rx));
+    let read_heavy_rx = Arc::new(Mutex::new(read_heavy_rx));
+    let read_threads = config.storage.read.threads + config.storage.read.heavy_threads;
     let stored_confirmed_slot =
-        storage::slots::StoredSlotsRead::new(stored_slots.clone(), config.storage.read.threads);
-    for index in 0..config.storage.read.threads {
+        storage::slots::StoredSlotsRead::new(stored_slots.clone(), read_threads);
+    for index in 0..read_threads {
+        let (lane, read_requests_rx) = if index < config.storage.read.threads {
+            (ReadLane::Fast, &read_fast_rx)
+        } else {
+            (ReadLane::Heavy, &read_heavy_rx)
+        };
         let affinity = config.storage.read.affinity.as_ref().map(|affinity| {
-            if affinity.len() == config.storage.read.threads {
+            if affinity.len() == read_threads {
                 vec![affinity[index]]
             } else {
                 affinity.clone()
@@ -159,16 +167,18 @@ fn try_main() -> anyhow::Result<()> {
 
         let jh = storage::read::start(
             index,
+            lane,
             affinity,
             sync_tx.subscribe(),
             config.storage.read.thread_max_async_requests,
             config.storage.read.thread_max_files_requests,
-            Arc::clone(&read_requests_rx),
+            Arc::clone(read_requests_rx),
             stored_confirmed_slot.clone(),
         )?;
         threads.push((format!("alpStorageRd{index:02}"), Some(jh)));
     }
-    drop(read_requests_rx);
+    drop(read_fast_rx);
+    drop(read_heavy_rx);
 
     // Storage write runtime
     let jh = storage::write::start(

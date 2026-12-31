@@ -5,11 +5,11 @@ use {
         rpc::{upstream::RpcClientJsonrpc, workers::WorkRequest},
         storage::{
             read::{
-                ReadRequest, ReadResultBlock, ReadResultBlockHeight, ReadResultBlockTime,
-                ReadResultBlockhashValid, ReadResultBlocks, ReadResultInflationReward,
-                ReadResultLatestBlockhash, ReadResultRecentPrioritizationFees,
-                ReadResultSignaturePosition, ReadResultSignatureStatuses,
-                ReadResultSignaturesForAddress, ReadResultTransaction,
+                ReadLane, ReadRequest, ReadRequestsSender, ReadResultBlock, ReadResultBlockHeight,
+                ReadResultBlockTime, ReadResultBlockhashValid, ReadResultBlocks,
+                ReadResultInflationReward, ReadResultLatestBlockhash,
+                ReadResultRecentPrioritizationFees, ReadResultSignaturePosition,
+                ReadResultSignatureStatuses, ReadResultSignaturesForAddress, ReadResultTransaction,
                 ReadResultTransactionsForAddress,
             },
             rocksdb::{
@@ -79,9 +79,10 @@ use {
         time::{Duration, Instant},
     },
     tokio::{
-        sync::{OnceCell, mpsc, oneshot},
+        sync::{OnceCell, Semaphore, oneshot},
         task::spawn_blocking,
         time::sleep,
+        time::timeout_at,
     },
     tracing::{debug, error, warn},
 };
@@ -115,10 +116,12 @@ pub struct State {
     gtfa_limit_full: usize,
     gss_transaction_history: bool,
     grpf_percentile: bool,
-    requests_tx: mpsc::Sender<ReadRequest>,
+    requests_tx: ReadRequestsSender,
     db_write_inflation_reward: RocksdbWriteInflationReward,
     upstreams: Vec<RpcClientJsonrpc>,
     workers: Sender<WorkRequest>,
+    // limits CPU used by encoding of getTransactionsForAddress, which is done outside of `workers`
+    gtfa_encode_slots: Arc<Semaphore>,
     getblock_cache: Option<BlockCache>,
     cluster_processed_slot: Arc<AtomicU64>,
     health_check_slot_distance: u64,
@@ -131,7 +134,7 @@ impl State {
     pub fn new(
         config: ConfigRpc,
         stored_slots: StoredSlots,
-        requests_tx: mpsc::Sender<ReadRequest>,
+        requests_tx: ReadRequestsSender,
         db_write_inflation_reward: RocksdbWriteInflationReward,
         workers: Sender<WorkRequest>,
         cluster_processed_slot: Arc<AtomicU64>,
@@ -174,6 +177,7 @@ impl State {
             db_write_inflation_reward,
             upstreams,
             workers,
+            gtfa_encode_slots: Arc::new(Semaphore::new((config.workers.threads / 2).max(1))),
             getblock_cache: BlockCache::new(&config.getblock_cache),
             cluster_processed_slot,
             health_check_slot_distance: config.health_check.slot_distance,
@@ -192,7 +196,7 @@ impl State {
 pub fn create_request_processor(
     config: ConfigRpc,
     stored_slots: StoredSlots,
-    requests_tx: mpsc::Sender<ReadRequest>,
+    requests_tx: ReadRequestsSender,
     db_write_inflation_reward: RocksdbWriteInflationReward,
     workers: Sender<WorkRequest>,
     health_disabled: Arc<AtomicBool>,
@@ -3148,12 +3152,16 @@ impl RpcRequestTransactionsForAddress {
         anyhow::ensure!(
             self.state
                 .requests_tx
-                .send(ReadRequest::Transaction {
-                    deadline,
-                    signature,
-                    tx,
-                    x_subscription_id: Arc::clone(&self.x_subscription_id),
-                })
+                // one request reads up to `gtfa_limit_full` transactions at once
+                .send_to(
+                    ReadLane::Heavy,
+                    ReadRequest::Transaction {
+                        deadline,
+                        signature,
+                        tx,
+                        x_subscription_id: Arc::clone(&self.x_subscription_id),
+                    },
+                )
                 .await
                 .is_ok(),
             "request channel is closed"
@@ -3198,7 +3206,18 @@ impl RpcRequestTransactionsForAddress {
         let max_supported_transaction_version = self.max_supported_transaction_version;
         let id = self.id.clone();
 
+        // permit is moved to the task because the task is not cancelled with the request
+        let Ok(permit) = timeout_at(
+            deadline.into(),
+            Arc::clone(&self.state.gtfa_encode_slots).acquire_owned(),
+        )
+        .await
+        else {
+            anyhow::bail!("timeout");
+        };
+        let permit = permit.expect("semaphore is never closed");
         match spawn_blocking(move || {
+            let _permit = permit;
             let tx_with_meta = match generated::ConfirmedTransaction::decode(bytes.as_ref()) {
                 Ok(tx) => match TransactionWithStatusMeta::try_from(tx) {
                     Ok(tx_with_meta) => tx_with_meta,
