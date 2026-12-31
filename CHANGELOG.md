@@ -14,6 +14,7 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Features
 
+- storage: separate read lanes for small lookups and heavy reads (`getBlock`, `getTransactionsForAddress`), add option `storage.read.heavy_threads`, add metrics `read_queue_wait_seconds` and `read_files_wait_seconds`
 - alpamayo: bump to agave v4.5
 - alpamayo: getInflationReward returns `blockRewardAmount` and sums stake + block revenue sharing rewards per address, same as agave v4.5 (auto-detects feature `block_revenue_sharing` via upstream `getAccountInfo`)
 

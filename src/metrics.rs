@@ -32,6 +32,8 @@ pub const STORAGE_STORED_SLOTS: &str = "storage_stored_slots"; // type
 pub const STORAGE_FILES_SPACE: &str = "storage_files_space_bytes"; // id, type
 
 pub const READ_DISK_SECONDS_TOTAL: &str = "read_disk_seconds_total"; // x_subscription_id, type
+pub const READ_QUEUE_WAIT_SECONDS: &str = "read_queue_wait_seconds"; // lane
+pub const READ_FILES_WAIT_SECONDS: &str = "read_files_wait_seconds"; // lane
 
 pub const WRITE_BLOCK_SYNC_SECONDS: &str = "write_block_sync_seconds";
 
@@ -66,6 +68,12 @@ pub fn setup() -> anyhow::Result<PrometheusHandle> {
                 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
             ],
         )?
+        .set_buckets_for_metric(
+            Matcher::Prefix("read_".to_owned()),
+            &[
+                0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
+            ],
+        )?
         .install_recorder()
         .context("failed to install prometheus exporter")?;
 
@@ -97,6 +105,14 @@ pub fn setup() -> anyhow::Result<PrometheusHandle> {
     describe_gauge!(
         READ_DISK_SECONDS_TOTAL,
         "Read disk time by x-subscription-id and type"
+    );
+    describe_histogram!(
+        READ_QUEUE_WAIT_SECONDS,
+        "Time from sending a read request until a read thread takes it, by lane"
+    );
+    describe_histogram!(
+        READ_FILES_WAIT_SECONDS,
+        "Time of waiting for a free files read slot, by lane"
     );
 
     describe_histogram!(WRITE_BLOCK_SYNC_SECONDS, "Write block sync time");

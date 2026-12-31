@@ -6,7 +6,7 @@ use {
             upstream::RpcClientHttpget,
         },
         storage::{
-            read::{ReadRequest, ReadResultBlock, ReadResultTransaction},
+            read::{ReadRequest, ReadRequestsSender, ReadResultBlock, ReadResultTransaction},
             slots::StoredSlots,
         },
         util::tokens_match,
@@ -39,7 +39,7 @@ use {
         },
         time::{Duration, Instant},
     },
-    tokio::sync::{mpsc, oneshot},
+    tokio::sync::oneshot,
     tracing::info,
 };
 
@@ -89,7 +89,7 @@ pub struct State {
     extra_headers: HeaderMap,
     request_timeout: Duration,
     supported_calls: SupportedCalls,
-    requests_tx: mpsc::Sender<ReadRequest>,
+    requests_tx: ReadRequestsSender,
     upstreams: Vec<RpcClientHttpget>,
     admin_token: Option<String>,
     health_disabled: Arc<AtomicBool>,
@@ -99,7 +99,7 @@ impl State {
     pub fn new(
         config: &ConfigRpc,
         stored_slots: StoredSlots,
-        requests_tx: mpsc::Sender<ReadRequest>,
+        requests_tx: ReadRequestsSender,
         health_disabled: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
         Ok(Self {

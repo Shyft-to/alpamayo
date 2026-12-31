@@ -62,12 +62,16 @@ storage:
     path: ./db/alpamayo/rocksdb # Rocksdb location, don't forget to increase `max_open_files`
     index_slot_compression: lz4 # Slot info (transactions and touched addresses) compression: none, snappy, zlib, bz2, lz4, lz4hc, zstd
     index_sfa_compression: lz4 # Address signatures per slot compression: none, snappy, zlib, bz2, lz4, lz4hc, zstd
-    # read_workers: null # Number of threads used to read data from Rocksdb, by default number of CPUs on the system
+    # read_workers: null # Number of threads used to read data from Rocksdb (split equally between read lanes), by default number of CPUs on the system
   # write:
   #   affinity: null # Optional affinity of write thread, used to build blocks and write them to storage files
   read:
-    threads: 1 # Number of single-threaded tokio runtimes used to read data from storage files
-    # affinity: null # Optional affinity of read tokio runtimes
+    # Reads are split in two lanes with own queue, threads and limits, so heavy reads don't delay small lookups
+    # Number of single-threaded tokio runtimes used for small lookups: getTransaction, getSignatureStatuses, getBlockTime, etc.
+    threads: 1
+    # Number of single-threaded tokio runtimes used for heavy reads: getBlock, getTransactionsForAddress
+    heavy_threads: 2
+    # affinity: null # Optional affinity of read tokio runtimes, `threads` first and then `heavy_threads`
     # Max number of async requests handled by every read thread
     # async requests: getBlock, getInflationReward, getSignaturesForAddress, getSignatureStatuses, getTransaction
     thread_max_async_requests: 1024

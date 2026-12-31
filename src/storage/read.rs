@@ -1,6 +1,6 @@
 use {
     crate::{
-        metrics::READ_DISK_SECONDS_TOTAL,
+        metrics::{READ_DISK_SECONDS_TOTAL, READ_FILES_WAIT_SECONDS, READ_QUEUE_WAIT_SECONDS},
         rpc::api_jsonrpc::RpcRequestBlocksUntil,
         source::{block::BlockWithBinary, fees::TransactionsFees},
         storage::{
@@ -17,7 +17,7 @@ use {
         future::{FutureExt, LocalBoxFuture, ready},
         stream::{FuturesUnordered, StreamExt},
     },
-    metrics::gauge,
+    metrics::{gauge, histogram},
     richat_metrics::duration_to_seconds,
     solana_clock::{Epoch, MAX_PROCESSING_AGE, MAX_RECENT_BLOCKHASHES, Slot, UnixTimestamp},
     solana_commitment_config::{CommitmentConfig, CommitmentLevel},
@@ -36,7 +36,7 @@ use {
         time::Instant,
     },
     tokio::{
-        sync::{Mutex, Semaphore, broadcast, mpsc, oneshot},
+        sync::{Mutex, Semaphore, SemaphorePermit, broadcast, mpsc, oneshot},
         time::timeout_at,
     },
     tracing::error,
@@ -44,13 +44,102 @@ use {
 
 const RPF_MAX_NUM_RECENT_BLOCKS: usize = 150;
 
+/// Reads are split in two lanes, each with own queue, read threads, files slots and rocksdb
+/// workers, so a burst of heavy reads can't delay small lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadLane {
+    /// Small lookups: getTransaction, getSignatureStatuses, getBlockTime, etc.
+    Fast,
+    /// Large reads or reads with large fan-out: getBlock, getTransactionsForAddress
+    Heavy,
+}
+
+impl ReadLane {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Heavy => "heavy",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct QueuedReadRequest {
+    queued_at: Instant,
+    request: ReadRequest,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadRequestsSender {
+    fast: mpsc::Sender<QueuedReadRequest>,
+    heavy: mpsc::Sender<QueuedReadRequest>,
+}
+
+impl ReadRequestsSender {
+    /// Returns sender and receivers of the fast and the heavy lanes, `capacity` is per lane
+    pub fn channel(
+        capacity: usize,
+    ) -> (
+        Self,
+        mpsc::Receiver<QueuedReadRequest>,
+        mpsc::Receiver<QueuedReadRequest>,
+    ) {
+        let (fast, fast_rx) = mpsc::channel(capacity);
+        let (heavy, heavy_rx) = mpsc::channel(capacity);
+        (Self { fast, heavy }, fast_rx, heavy_rx)
+    }
+
+    /// Send request to the default lane of the request
+    pub async fn send(&self, request: ReadRequest) -> Result<(), mpsc::error::SendError<()>> {
+        self.send_to(request.lane(), request).await
+    }
+
+    pub async fn send_to(
+        &self,
+        lane: ReadLane,
+        request: ReadRequest,
+    ) -> Result<(), mpsc::error::SendError<()>> {
+        let tx = match lane {
+            ReadLane::Fast => &self.fast,
+            ReadLane::Heavy => &self.heavy,
+        };
+        // taken before `send`, so time of waiting for free space in the queue is included
+        let queued_at = Instant::now();
+        tx.send(QueuedReadRequest { queued_at, request })
+            .await
+            .map_err(|_| mpsc::error::SendError(()))
+    }
+}
+
+#[derive(Debug)]
+struct FilesSlots {
+    lane: ReadLane,
+    semaphore: Semaphore,
+}
+
+impl FilesSlots {
+    async fn acquire(&self) -> SemaphorePermit<'_> {
+        let ts = Instant::now();
+        let permit = self
+            .semaphore
+            .acquire()
+            .await
+            .expect("semaphore is never closed");
+        histogram!(READ_FILES_WAIT_SECONDS, "lane" => self.lane.as_str())
+            .record(duration_to_seconds(ts.elapsed()));
+        permit
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     index: usize,
+    lane: ReadLane,
     affinity: Option<Vec<usize>>,
     mut sync_rx: broadcast::Receiver<ReadWriteSyncMessage>,
     max_async_requests: usize,
     max_files_requests: usize,
-    requests_rx: Arc<Mutex<mpsc::Receiver<ReadRequest>>>,
+    requests_rx: Arc<Mutex<mpsc::Receiver<QueuedReadRequest>>>,
     mut stored_slots_read: StoredSlotsRead,
 ) -> anyhow::Result<thread::JoinHandle<anyhow::Result<()>>> {
     thread::Builder::new()
@@ -78,7 +167,7 @@ pub fn start(
                         for (slot, block) in recent_blocks {
                             storage_processed.set_confirmed(slot, Some(block));
                         }
-                        (blocks, db_read, storage_files)
+                        (blocks, db_read.for_lane(lane), storage_files)
                     }
                     Ok(_) => anyhow::bail!("invalid sync message"),
                     Err(broadcast::error::RecvError::Closed) => return Ok(()), // shutdown
@@ -88,7 +177,10 @@ pub fn start(
                 };
                 stored_slots_read.set_ready(storage_processed.is_ready());
 
-                let max_files_requests = Arc::new(Semaphore::new(max_files_requests));
+                let max_files_requests = Arc::new(FilesSlots {
+                    lane,
+                    semaphore: Semaphore::new(max_files_requests),
+                });
                 let result = start2(
                     index,
                     sync_rx,
@@ -140,8 +232,8 @@ async fn start2(
     confirmed_in_process: &mut Option<(Slot, Option<Arc<BlockWithBinary>>)>,
     storage_processed: &mut StorageProcessed,
     max_async_requests: usize,
-    max_files_requests: Arc<Semaphore>,
-    read_requests_rx: Arc<Mutex<mpsc::Receiver<ReadRequest>>>,
+    max_files_requests: Arc<FilesSlots>,
+    read_requests_rx: Arc<Mutex<mpsc::Receiver<QueuedReadRequest>>>,
     read_requests: &mut FuturesUnordered<LocalBoxFuture<'_, Option<ReadRequest>>>,
     mut stored_slots_read: StoredSlotsRead,
 ) -> anyhow::Result<()> {
@@ -201,9 +293,11 @@ async fn start2(
             },
             // get new request
             message = read_requests_rx.lock().then(|mut rx| async move { rx.recv().await }), if read_requests_len < max_async_requests => {
-                let Some(request) = message else {
+                let Some(QueuedReadRequest { queued_at, request }) = message else {
                     return Ok(());
                 };
+                histogram!(READ_QUEUE_WAIT_SECONDS, "lane" => max_files_requests.lane.as_str())
+                    .record(duration_to_seconds(queued_at.elapsed()));
 
                 if let Some(future) = request.process(
                     blocks,
@@ -698,6 +792,30 @@ pub enum ReadRequest {
 }
 
 impl ReadRequest {
+    const fn lane(&self) -> ReadLane {
+        match self {
+            Self::Block { .. }
+            | Self::TransactionsForAddress { .. }
+            | Self::TransactionsForAddress2 { .. }
+            | Self::TransactionsForAddress3 { .. }
+            | Self::SignaturePosition { .. }
+            | Self::SignaturePosition2 { .. } => ReadLane::Heavy,
+            Self::BlockHeight { .. }
+            | Self::Blocks { .. }
+            | Self::BlockTime { .. }
+            | Self::InflationReward { .. }
+            | Self::LatestBlockhash { .. }
+            | Self::RecentPrioritizationFees { .. }
+            | Self::SignaturesForAddress { .. }
+            | Self::SignaturesForAddress2 { .. }
+            | Self::SignaturesForAddress3 { .. }
+            | Self::SignatureStatuses { .. }
+            | Self::Transaction { .. }
+            | Self::Transaction2 { .. }
+            | Self::BlockhashValid { .. } => ReadLane::Fast,
+        }
+    }
+
     fn process<'a>(
         self,
         blocks: &StoredBlocksRead,
@@ -705,7 +823,7 @@ impl ReadRequest {
         storage_files: &StorageFilesRead,
         confirmed_in_process: &Option<(Slot, Option<Arc<BlockWithBinary>>)>,
         storage_processed: &StorageProcessed,
-        max_files_requests: &Arc<Semaphore>,
+        max_files_requests: &Arc<FilesSlots>,
     ) -> Option<LocalBoxFuture<'a, Option<Self>>> {
         match self {
             Self::Block {
@@ -1896,5 +2014,63 @@ impl ReadRequest {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block() -> ReadRequest {
+        ReadRequest::Block {
+            deadline: Instant::now(),
+            slot: 1,
+            tx: oneshot::channel().0,
+            x_subscription_id: "".into(),
+        }
+    }
+
+    fn transaction() -> ReadRequest {
+        ReadRequest::Transaction {
+            deadline: Instant::now(),
+            signature: Signature::default(),
+            tx: oneshot::channel().0,
+            x_subscription_id: "".into(),
+        }
+    }
+
+    #[test]
+    fn full_heavy_lane_does_not_block_fast_lane() {
+        let (tx, mut fast_rx, mut heavy_rx) = ReadRequestsSender::channel(1);
+
+        // heavy queue is full: neither getBlock nor a fan-out transaction read fits
+        assert!(tx.send(block()).now_or_never().unwrap().is_ok());
+        assert!(tx.send(block()).now_or_never().is_none());
+        assert!(
+            tx.send_to(ReadLane::Heavy, transaction())
+                .now_or_never()
+                .is_none()
+        );
+
+        // single transaction lookup still goes through
+        assert!(tx.send(transaction()).now_or_never().unwrap().is_ok());
+        assert!(matches!(
+            fast_rx.try_recv().unwrap().request,
+            ReadRequest::Transaction { .. }
+        ));
+
+        // fan-out transaction read is delivered to the heavy lane
+        assert!(heavy_rx.try_recv().is_ok());
+        assert!(
+            tx.send_to(ReadLane::Heavy, transaction())
+                .now_or_never()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(fast_rx.try_recv().is_err());
+        assert!(matches!(
+            heavy_rx.try_recv().unwrap().request,
+            ReadRequest::Transaction { .. }
+        ));
     }
 }

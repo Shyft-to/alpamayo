@@ -5,6 +5,7 @@ use {
         storage::{
             blocks::{StoredBlock, StoredBlocksWrite},
             files::{StorageFilesWrite, StorageId},
+            read::ReadLane,
             sync::ReadWriteSyncMessage,
         },
         util::{HashMap, VecSide},
@@ -673,6 +674,7 @@ impl Rocksdb {
 
         let (write_tx, write_rx) = mpsc::sync_channel(1);
         let (read_tx, read_rx) = mpsc::channel();
+        let (read_heavy_tx, read_heavy_rx) = mpsc::channel();
 
         let mut threads = vec![];
         let jh = Builder::new().name("rocksdbWrt".to_owned()).spawn({
@@ -684,11 +686,17 @@ impl Rocksdb {
         })?;
         threads.push(("rocksdbWrt".to_owned(), Some(jh)));
         let read_rx = Arc::new(Mutex::new(read_rx));
-        for index in 0..config.read_workers {
+        let read_heavy_rx = Arc::new(Mutex::new(read_heavy_rx));
+        // workers are split equally between read lanes, at least one per lane
+        for index in 0..config.read_workers.max(2) {
             let th_name = format!("rocksdbRd{index:02}");
             let jh = Builder::new().name(th_name.clone()).spawn({
                 let db = Arc::clone(&db);
-                let read_rx = Arc::clone(&read_rx);
+                let read_rx = Arc::clone(if index % 2 == 0 {
+                    &read_rx
+                } else {
+                    &read_heavy_rx
+                });
                 move || {
                     RocksdbRead::spawn(db, read_rx);
                     Ok(())
@@ -703,7 +711,10 @@ impl Rocksdb {
                 sync_tx,
             },
             RocksdbWriteInflationReward { req_tx: write_tx },
-            RocksdbRead { req_tx: read_tx },
+            RocksdbRead {
+                req_tx: read_tx,
+                req_heavy_tx: read_heavy_tx,
+            },
             threads,
         ))
     }
@@ -1438,9 +1449,18 @@ enum ReadRequest {
 #[derive(Debug, Clone)]
 pub struct RocksdbRead {
     req_tx: mpsc::Sender<ReadRequest>,
+    req_heavy_tx: mpsc::Sender<ReadRequest>,
 }
 
 impl RocksdbRead {
+    /// Use workers of the given lane for all reads, fast lane is used by default
+    pub fn for_lane(mut self, lane: ReadLane) -> Self {
+        if lane == ReadLane::Heavy {
+            self.req_tx = self.req_heavy_tx.clone();
+        }
+        self
+    }
+
     fn spawn(db: Arc<DB>, read_rx: Arc<Mutex<mpsc::Receiver<ReadRequest>>>) {
         loop {
             let lock = mutex_lock(&read_rx);

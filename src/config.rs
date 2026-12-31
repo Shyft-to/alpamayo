@@ -54,6 +54,10 @@ impl Config {
         if config.metrics.token.is_none() {
             config.metrics.token = config.rpc.admin_token.clone();
         }
+        anyhow::ensure!(
+            config.storage.read.threads > 0 && config.storage.read.heavy_threads > 0,
+            "`storage.read.threads` and `storage.read.heavy_threads` should be greater than zero"
+        );
         Ok(config)
     }
 }
@@ -299,9 +303,11 @@ pub struct ConfigStorageWrite {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ConfigStorageRead {
-    /// Number of threads
+    /// Number of threads for small lookups (getTransaction, getSignatureStatuses, etc)
     pub threads: usize,
-    /// Thread affinity
+    /// Number of threads for heavy reads (getBlock, getTransactionsForAddress)
+    pub heavy_threads: usize,
+    /// Thread affinity, `threads` first and then `heavy_threads`
     #[serde(deserialize_with = "deserialize_affinity")]
     pub affinity: Option<Vec<usize>>,
     #[serde(deserialize_with = "deserialize_num_str")]
@@ -314,6 +320,7 @@ impl Default for ConfigStorageRead {
     fn default() -> Self {
         Self {
             threads: 1,
+            heavy_threads: 1,
             affinity: None,
             thread_max_async_requests: 1024,
             thread_max_files_requests: 32,
@@ -639,4 +646,20 @@ where
     D: Deserializer<'de>,
 {
     deserialize_humansize(deserializer).map(|value| value as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_read_heavy_threads() {
+        // configs created before read lanes don't have `heavy_threads`
+        let config: ConfigStorageRead = serde_yaml::from_str("threads: 2").unwrap();
+        assert_eq!((config.threads, config.heavy_threads), (2, 1));
+
+        let config: ConfigStorageRead =
+            serde_yaml::from_str("threads: 1\nheavy_threads: 2").unwrap();
+        assert_eq!((config.threads, config.heavy_threads), (1, 2));
+    }
 }
